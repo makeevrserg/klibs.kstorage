@@ -3,7 +3,7 @@
 plugins {
     id("org.jetbrains.kotlin.multiplatform")
     id("ru.astrainteractive.gradleplugin.publication")
-    id("ru.astrainteractive.gradleplugin.detekt")
+    id("ru.astrainteractive.klibs.rules.gradle.detekt")
     id("ru.astrainteractive.gradleplugin.rootinfo")
 }
 
