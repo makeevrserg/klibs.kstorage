@@ -1,4 +1,4 @@
-[![version](https://img.shields.io/maven-central/v/ru.astrainteractive.klibs/kstorage?style=flat-square)](https://github.com/makeevrserg/kstorage)
+[![version](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Freposilite.astrainteractive.ru%2Freleases%2Fru%2Fastrainteractive%2Fklibs%2Fkstorage%2Fmaven-metadata.xml&style=flat-square&label=reposilite)](https://github.com/makeevrserg/kstorage)
 [![kotlin_version](https://img.shields.io/badge/kotlin-2.3.0-blueviolet?style=flat-square)](https://github.com/makeevrserg/kstorage)
 
 ## KStorage
@@ -36,6 +36,10 @@ klibs-kstorage = { module = "ru.astrainteractive.klibs:kstorage", version.ref = 
 #### Gradle
 
 ```kotlin
+repositories {
+    maven("https://reposilite.astrainteractive.ru/releases")
+}
+
 implementation("ru.astrainteractive.klibs:kstorage:<version>")
 // or version catalogs
 implementation(libs.klibs.kstorage)

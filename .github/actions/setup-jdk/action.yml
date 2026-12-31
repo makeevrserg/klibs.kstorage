@@ -1,0 +1,15 @@
+name: "setup-jdk"
+description: "Sets up the project JDK (Temurin) used across all workflows"
+inputs:
+  java-version:
+    description: "JDK version to install"
+    required: false
+    default: "21"
+runs:
+  using: "composite"
+  steps:
+    - name: Set up JDK ${{ inputs.java-version }}
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: 'temurin'
+        java-version: ${{ inputs.java-version }}
