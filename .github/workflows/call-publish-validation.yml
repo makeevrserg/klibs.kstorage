@@ -1,43 +1,22 @@
-name: "Validate publication"
+name: "publish-validation"
 on:
   workflow_call:
-    secrets:
-      ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME:
-        required: true
-      ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD:
-        required: true
-      ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY:
-        required: true
-      ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYID:
-        required: true
-      ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD:
-        required: true
+
+permissions:
+  contents: read
 
 jobs:
-  validate_publish:
-    strategy:
-      matrix:
-        target:
-          - "publishToMavenLocal"
-    name: "Publish to Maven Local"
+  publish_validation:
+    name: Publish to Maven Local
     runs-on: ubuntu-latest
-    env:
-      ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALUSERNAME }}
-      ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD }}
-      ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEY }}
-      ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYID }}
-      ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_SIGNINGINMEMORYKEYPASSWORD }}
     steps:
-      - name: Checkout repository
+      - name: Checkout Git repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up JDK 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-      - name: Make gradlew executable
+      - name: Set up JDK
+        uses: ./.github/actions/setup-jdk
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+      - name: Give gradle permission
         run: chmod +x gradlew
       - name: Publish to Maven Local
-        uses: gradle/gradle-build-action@ac2d340dc04d9e1113182899e983b5400c17cda1 # v3
-        with:
-          arguments: ${{ matrix.target }} --stacktrace
+        run: ./gradlew publishToMavenLocal --stacktrace
