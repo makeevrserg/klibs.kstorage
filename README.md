@@ -17,6 +17,7 @@ underlying storage mechanisms.
 - **Thread-Safe by Default**: Every Krate is protected by a built-in platform-specific lock — no
   manual synchronization needed.
 - **Reactive**: First-class `StateFlow` and `Flow` support for observing value changes.
+- **Keyed Directory Storage**: `KrateDirectory` manages file-per-entity / key-per-entity collections with per-key locks, reactive `entriesFlow`, bounded parallel loading, and atomic JVM file writes.
 - **Lightweight**: Minimal overhead with a focus on simplicity and performance.
 - **Extensible**: Easily integrate with any storage backend — SharedPreferences, DataStore, ROOM,
   files, or your own.
@@ -340,6 +341,124 @@ val reactive: StateFlowMutableKrate<Int> = nonNull.asStateFlowMutableKrate()
 ```
 
 All wrappers share the same underlying lock, so the entire chain is thread-safe.
+
+## 📁 KrateDirectory — Keyed Multi-Entity Storage
+
+A regular `Krate<T>` wraps **one** stored value (one config file, one settings key).
+When you need to store **many independent entities** — for example, one file per player
+(`players/<uuid>.json`), one YAML file per claim, or one record per dynamic key — keeping them all
+in a single `SuspendMutableKrate<Map<K, V>>` has two major drawbacks:
+
+1. Updating one entity rewrites the entire file for every entity.
+2. A single global lock serializes unrelated keys against each other.
+
+On the other hand, constructing a fresh `DefaultSuspendMutableKrate` on every call creates a new
+lock each time (so concurrent writes for the same key race) and gives you no shared reactive view
+of the whole directory.
+
+`KrateDirectory<K, V>` solves this by managing a registry of per-key `SuspendMutableKrate<V>`
+instances backed by a pluggable `KrateDirectoryStorage<K, V>`:
+
+| Concern | `SuspendMutableKrate<Map<K, V>>` | `KrateDirectory<K, V>` |
+|---|---|---|
+| Storage layout | One shared blob/file | One independent entry/file per key |
+| Concurrency | One lock for all keys | Independent coroutine `Mutex` per key |
+| Bulk startup load | Single read | Concurrent `loadAll()` bounded by `Semaphore(maxConcurrency)` |
+| Reactive observation | Whole-map `StateFlow` | Shared `entriesFlow: StateFlow<Map<K, V>>` synced with per-key krates |
+| Single-key access | Manual map copy | `krateOf(key): SuspendMutableKrate<V>` (cached, shared lock) |
+
+### File-per-Entity Storage on JVM (`FileKrateDirectoryStorage`)
+
+`FileKrateDirectoryStorage` is serializer-agnostic (works with JSON, YAML, TOML, or any text
+format), performs disk I/O on an IO dispatcher, writes atomically through a `.tmp` file + move,
+and rejects blank or path-traversal keys (`../`):
+
+```kotlin
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import ru.astrainteractive.klibs.kstorage.directory.FileKrateDirectoryStorage
+import ru.astrainteractive.klibs.kstorage.directory.KrateDirectory
+import ru.astrainteractive.klibs.kstorage.directory.impl.DefaultKrateDirectory
+import java.io.File
+import java.util.UUID
+
+@Serializable
+data class PlayerHomes(val homes: Map<String, String>)
+
+val json = Json { ignoreUnknownKeys = true }
+
+val storage = FileKrateDirectoryStorage<UUID, PlayerHomes>(
+    folder = File("data/homes"),
+    extension = "json",
+    keyToFileName = UUID::toString,
+    fileNameToKey = { name -> runCatching { UUID.fromString(name) }.getOrNull() },
+    encode = { homes -> json.encodeToString(homes) },
+    decode = { raw -> runCatching { json.decodeFromString<PlayerHomes>(raw) }.getOrNull() }
+)
+
+val homesDirectory: KrateDirectory<UUID, PlayerHomes> = DefaultKrateDirectory(
+    storage = storage,
+    factory = { PlayerHomes(homes = emptyMap()) },
+    maxConcurrency = 8
+)
+```
+
+### Reading, Updating, Bulk Loading, and Deleting
+
+```kotlin
+// Load all existing files concurrently (at most maxConcurrency files at a time)
+val allHomes: Map<UUID, PlayerHomes> = homesDirectory.loadAll()
+
+// Read without creating a default if the file does not exist
+val existing: PlayerHomes? = homesDirectory.get(playerUuid)
+
+// Read or materialize default from factory
+val current: PlayerHomes = homesDirectory.getOrDefault(playerUuid)
+
+// Atomic per-key read-modify-write (other players are NOT blocked)
+val updated: PlayerHomes = homesDirectory.update(playerUuid) { data ->
+    data.copy(homes = data.homes + ("base" to "world:100:64:-20"))
+}
+
+// Delete the file, evict its cached krate, and remove it from entriesFlow
+val removed: Boolean = homesDirectory.delete(playerUuid)
+
+// Drop from memory without touching disk (for example on player quit or reload)
+homesDirectory.evict(playerUuid)
+homesDirectory.clearCache()
+```
+
+### Reactive Indexes (`entriesFlow`) & Per-Key Krates (`krateOf`)
+
+Every mutation through `homesDirectory` or through a per-key `SuspendMutableKrate` returned by
+`krateOf(key)` automatically updates `entriesFlow`:
+
+```kotlin
+// Build a reactive derived index across all loaded entities
+val totalHomesCount: Flow<Int> = homesDirectory.entriesFlow.map { entries ->
+    entries.values.sumOf { it.homes.size }
+}
+
+// Hand a single-key SuspendMutableKrate to a feature that only needs one player's data
+val playerKrate: SuspendMutableKrate<PlayerHomes> = homesDirectory.krateOf(playerUuid)
+playerKrate.save { data -> data.copy(homes = data.homes - "base") }
+// homesDirectory.entriesFlow immediately reflects the updated entry
+```
+
+### Multiplatform & Testing (`InMemoryKrateDirectoryStorage`)
+
+`KrateDirectory`, `ReadOnlyKrateDirectory`, `DefaultKrateDirectory`, `KrateDirectoryStorage`, and
+`InMemoryKrateDirectoryStorage` all live in `commonMain` and work on every KMP target:
+
+```kotlin
+val testDirectory: KrateDirectory<String, Int> = DefaultKrateDirectory(
+    storage = InMemoryKrateDirectoryStorage(),
+    factory = { 0 }
+)
+```
+
+Implement `KrateDirectoryStorage<K, V>` (`listKeys`, `load`, `save`, `delete`) to back
+`DefaultKrateDirectory` with any custom persistence layer (SQL, DataStore, IndexedDB, remote API).
 
 ## 🌍 Platform Support
 
