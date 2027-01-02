@@ -3,7 +3,7 @@ package ru.astrainteractive.klibs.kstorage.directory.impl
 import kotlinx.coroutines.flow.StateFlow
 import ru.astrainteractive.klibs.kstorage.directory.KrateDirectory
 import ru.astrainteractive.klibs.kstorage.directory.StateFlowKrateDirectory
-import ru.astrainteractive.klibs.kstorage.internal.lock.LockOwner
+import ru.astrainteractive.klibs.kstorage.internal.lock.KeyedSuspendLockOwner
 import ru.astrainteractive.klibs.kstorage.suspend.SuspendMutableKrate
 
 /**
@@ -12,18 +12,17 @@ import ru.astrainteractive.klibs.kstorage.suspend.SuspendMutableKrate
  */
 class DefaultStateFlowKrateDirectory<K, V>(
     private val delegate: KrateDirectory<K, V>,
-    lockOwner: LockOwner = LockOwner.Reusable(delegate)
-) : StateFlowKrateDirectory<K, V>, LockOwner by lockOwner {
+    keyedLockOwner: KeyedSuspendLockOwner = KeyedSuspendLockOwner.Reusable(delegate)
+) : StateFlowKrateDirectory<K, V>, KeyedSuspendLockOwner by keyedLockOwner {
     private val cache = DirectoryEntriesCache<K, V>()
     override val entriesFlow: StateFlow<Map<K, V>> = cache.entriesFlow
-    internal val keyedMutex = KeyedMutex<K>(lockOwner = this)
 
     override suspend fun keys(): Set<K> {
         return delegate.keys()
     }
 
     override suspend fun get(key: K): V? {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             val loaded = delegate.get(key)
             if (loaded != null) {
                 cache.put(key = key, value = loaded)
@@ -35,7 +34,7 @@ class DefaultStateFlowKrateDirectory<K, V>(
     }
 
     override suspend fun getOrDefault(key: K): V {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             val value = delegate.getOrDefault(key)
             cache.put(key = key, value = value)
             value
@@ -46,20 +45,20 @@ class DefaultStateFlowKrateDirectory<K, V>(
         return StateFlowDirectoryEntryKrate(
             key = key,
             delegate = delegate.krateOf(key),
-            keyedMutex = keyedMutex,
+            keyedLock = keyedLock,
             cache = cache
         )
     }
 
     override suspend fun save(key: K, value: V) {
-        keyedMutex.withKeyLock(key) {
+        keyedLock.withKeyLock(key) {
             delegate.save(key, value)
             cache.put(key = key, value = value)
         }
     }
 
     override suspend fun update(key: K, block: suspend (V) -> V): V {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             val updated = delegate.update(key, block)
             cache.put(key = key, value = updated)
             updated
@@ -67,7 +66,7 @@ class DefaultStateFlowKrateDirectory<K, V>(
     }
 
     override suspend fun delete(key: K): Boolean {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             val deleted = delegate.delete(key)
             cache.remove(key = key)
             deleted
@@ -81,7 +80,7 @@ class DefaultStateFlowKrateDirectory<K, V>(
     }
 
     override suspend fun evict(key: K) {
-        keyedMutex.withKeyLock(key) {
+        keyedLock.withKeyLock(key) {
             cache.remove(key = key)
         }
     }

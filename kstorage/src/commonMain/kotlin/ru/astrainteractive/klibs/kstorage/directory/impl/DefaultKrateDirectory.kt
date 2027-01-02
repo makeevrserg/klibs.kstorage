@@ -7,7 +7,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import ru.astrainteractive.klibs.kstorage.directory.KrateDirectory
 import ru.astrainteractive.klibs.kstorage.directory.KrateDirectoryStorage
-import ru.astrainteractive.klibs.kstorage.internal.lock.LockOwner
+import ru.astrainteractive.klibs.kstorage.internal.lock.KeyedSuspendLockOwner
 import ru.astrainteractive.klibs.kstorage.suspend.SuspendMutableKrate
 
 /**
@@ -24,23 +24,22 @@ class DefaultKrateDirectory<K, V>(
     private val storage: KrateDirectoryStorage<K, V>,
     private val factory: (K) -> V,
     maxConcurrency: Int = 8,
-    lockOwner: LockOwner = LockOwner.Default()
-) : KrateDirectory<K, V>, LockOwner by lockOwner {
+    keyedLockOwner: KeyedSuspendLockOwner = KeyedSuspendLockOwner.Default()
+) : KrateDirectory<K, V>, KeyedSuspendLockOwner by keyedLockOwner {
     private val safeMaxConcurrency = maxConcurrency.coerceAtLeast(1)
-    internal val keyedMutex = KeyedMutex<K>(lockOwner = this)
 
     override suspend fun keys(): Set<K> {
         return storage.listKeys()
     }
 
     override suspend fun get(key: K): V? {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             storage.load(key)
         }
     }
 
     override suspend fun getOrDefault(key: K): V {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             storage.load(key) ?: factory(key)
         }
     }
@@ -50,18 +49,18 @@ class DefaultKrateDirectory<K, V>(
             key = key,
             storage = storage,
             factory = factory,
-            keyedMutex = keyedMutex
+            keyedLock = keyedLock
         )
     }
 
     override suspend fun save(key: K, value: V) {
-        keyedMutex.withKeyLock(key) {
+        keyedLock.withKeyLock(key) {
             storage.save(key, value)
         }
     }
 
     override suspend fun update(key: K, block: suspend (V) -> V): V {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             val oldValue = storage.load(key) ?: factory(key)
             val newValue = block(oldValue)
             storage.save(key, newValue)
@@ -70,7 +69,7 @@ class DefaultKrateDirectory<K, V>(
     }
 
     override suspend fun delete(key: K): Boolean {
-        return keyedMutex.withKeyLock(key) {
+        return keyedLock.withKeyLock(key) {
             storage.delete(key)
         }
     }

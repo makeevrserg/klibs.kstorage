@@ -139,7 +139,7 @@ internal class FileKrateDirectoryStorageTest {
                 firstDirectory.save("player-a", 10)
                 firstDirectory.update("player-b") { current -> current + 25 }
                 firstDirectory.krateOf("player-c").save(50)
-                assertEquals(0, firstDirectory.keyedMutex.activeLockCount())
+                assertEquals(0, firstDirectory.keyedLock.activeLockCount)
 
                 val restartedDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
                 val loaded = restartedDirectory.loadAll()
@@ -150,7 +150,7 @@ internal class FileKrateDirectoryStorageTest {
                 )
                 assertTrue(restartedDirectory.delete("player-a"))
                 assertEquals(setOf("player-b", "player-c"), restartedDirectory.keys())
-                assertEquals(0, restartedDirectory.keyedMutex.activeLockCount())
+                assertEquals(0, restartedDirectory.keyedLock.activeLockCount)
             }
         }
     }
@@ -161,15 +161,16 @@ internal class FileKrateDirectoryStorageTest {
             withTempFolder { folder ->
                 val storage = createIntStorage(folder = folder)
 
-                val firstDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
-                    .asStateFlowKrateDirectory()
+                val firstBase = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                val firstDirectory = firstBase.asStateFlowKrateDirectory()
                 firstDirectory.save("player-a", 10)
                 firstDirectory.update("player-b") { current -> current + 25 }
                 firstDirectory.evict("player-a")
                 assertEquals(mapOf("player-b" to 25), firstDirectory.entriesFlow.value)
+                assertEquals(0, firstBase.keyedLock.activeLockCount)
 
-                val restartedDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
-                    .asStateFlowKrateDirectory()
+                val restartedBase = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                val restartedDirectory = restartedBase.asStateFlowKrateDirectory()
                 val loaded = restartedDirectory.loadAll()
 
                 assertEquals(mapOf("player-a" to 10, "player-b" to 25), loaded)
@@ -178,6 +179,7 @@ internal class FileKrateDirectoryStorageTest {
                 assertTrue(restartedDirectory.delete("player-a"))
                 assertEquals(mapOf("player-b" to 25), restartedDirectory.entriesFlow.value)
                 assertEquals(setOf("player-b"), restartedDirectory.keys())
+                assertEquals(0, restartedBase.keyedLock.activeLockCount)
             }
         }
     }

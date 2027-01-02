@@ -15,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -224,8 +225,31 @@ internal class DefaultStateFlowKrateDirectoryTest {
 
             assertNull(storage.load("counter"))
             assertFalse("counter" in stateFlowDirectory.entriesFlow.value)
-            assertEquals(0, stateFlowDirectory.keyedMutex.activeLockCount())
-            assertEquals(0, baseDirectory.keyedMutex.activeLockCount())
+            assertEquals(0, stateFlowDirectory.keyedLock.activeLockCount)
+            assertEquals(0, baseDirectory.keyedLock.activeLockCount)
+        }
+    }
+
+    @Test
+    fun GIVEN_state_flow_directory_WHEN_wrapping_default_THEN_shares_lock_and_allows_reentry(): TestResult {
+        return runTest {
+            val storage = InMemoryKrateDirectoryStorage(initialEntries = mapOf("reentrant" to 10))
+            val baseDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+            val stateFlowDirectory = DefaultStateFlowKrateDirectory(delegate = baseDirectory)
+
+            assertSame(baseDirectory.keyedLock, stateFlowDirectory.keyedLock)
+
+            val updated = stateFlowDirectory.update("reentrant") { current ->
+                assertEquals(10, stateFlowDirectory.get("reentrant"))
+                assertEquals(10, baseDirectory.get("reentrant"))
+                current + 7
+            }
+
+            assertEquals(17, updated)
+            assertEquals(17, storage.load("reentrant"))
+            assertEquals(mapOf("reentrant" to 17), stateFlowDirectory.entriesFlow.value)
+            assertEquals(0, stateFlowDirectory.keyedLock.activeLockCount)
+            assertEquals(0, baseDirectory.keyedLock.activeLockCount)
         }
     }
 

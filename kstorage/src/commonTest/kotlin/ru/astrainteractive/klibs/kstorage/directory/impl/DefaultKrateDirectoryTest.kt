@@ -30,7 +30,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertNull(loaded)
             assertTrue(directory.keys().isEmpty())
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -43,7 +43,7 @@ internal class DefaultKrateDirectoryTest {
             val loaded = directory.get("alpha")
 
             assertEquals(123, loaded)
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -60,7 +60,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertEquals("default-alpha", value)
             assertNull(storage.load("alpha"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -78,7 +78,7 @@ internal class DefaultKrateDirectoryTest {
             assertEquals(15, updated)
             assertEquals(15, storage.load("score"))
             assertEquals(setOf("score"), directory.keys())
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -126,7 +126,7 @@ internal class DefaultKrateDirectoryTest {
             val resetValue = first.resetAndGet()
             assertEquals(DEFAULT_VALUE, resetValue)
             assertEquals(DEFAULT_VALUE, storage.load("player-1"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -144,7 +144,7 @@ internal class DefaultKrateDirectoryTest {
             assertFalse(secondDelete)
             assertNull(storage.load("home"))
             assertNull(directory.get("home"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -164,7 +164,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertEquals(entries, loaded)
             assertEquals(maxConcurrency, storage.peakActiveLoads)
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -183,7 +183,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertEquals(entries, loaded)
             assertEquals(1, storage.peakActiveLoads)
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -206,7 +206,7 @@ internal class DefaultKrateDirectoryTest {
             }
 
             assertEquals(totalUpdates, storage.load("counter"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -239,7 +239,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertEquals("value-a", storage.load("key-a"))
             assertEquals("value-b", storage.load("key-b"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -270,7 +270,7 @@ internal class DefaultKrateDirectoryTest {
             }
 
             assertNull(directory.get("shared"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -284,17 +284,17 @@ internal class DefaultKrateDirectoryTest {
             assertFailsWith<IllegalStateException> {
                 directory.save("broken", 10)
             }
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
 
             storage.failNextLoad = true
             assertFailsWith<IllegalStateException> {
                 directory.get("broken")
             }
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
 
             directory.save("broken", 20)
             assertEquals(20, directory.get("broken"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
@@ -312,7 +312,7 @@ internal class DefaultKrateDirectoryTest {
                 }
             }
             holderEntered.await()
-            assertEquals(1, directory.keyedMutex.activeLockCount())
+            assertEquals(1, directory.keyedLock.activeLockCount)
 
             val waiterJob = launch {
                 directory.save("cancel-key", 99)
@@ -321,15 +321,33 @@ internal class DefaultKrateDirectoryTest {
 
             waiterJob.cancel()
             waiterJob.join()
-            assertEquals(1, directory.keyedMutex.activeLockCount())
+            assertEquals(1, directory.keyedLock.activeLockCount)
 
             holderJob.cancel()
             holderJob.join()
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
 
             directory.save("cancel-key", 42)
             assertEquals(42, directory.get("cancel-key"))
-            assertEquals(0, directory.keyedMutex.activeLockCount())
+            assertEquals(0, directory.keyedLock.activeLockCount)
+        }
+    }
+
+    @Test
+    fun GIVEN_directory_WHEN_get_is_called_inside_update_THEN_reenters_without_deadlock(): TestResult {
+        return runTest {
+            val storage = InMemoryKrateDirectoryStorage(initialEntries = mapOf("reentrant" to 10))
+            val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+
+            val updated = directory.update("reentrant") { current ->
+                val nestedLoaded = directory.get("reentrant")
+                assertEquals(10, nestedLoaded)
+                current + 5
+            }
+
+            assertEquals(15, updated)
+            assertEquals(15, directory.get("reentrant"))
+            assertEquals(0, directory.keyedLock.activeLockCount)
         }
     }
 
