@@ -17,6 +17,7 @@ underlying storage mechanisms.
 - **Thread-Safe by Default**: Every Krate is protected by a built-in platform-specific lock — no
   manual synchronization needed.
 - **Reactive**: First-class `StateFlow` and `Flow` support for observing value changes.
+- **Keyed Directories**: `KrateDirectory` for per-key storage with per-key locks and optional `StateFlow` caching.
 - **Lightweight**: Minimal overhead with a focus on simplicity and performance.
 - **Extensible**: Easily integrate with any storage backend — SharedPreferences, DataStore, ROOM,
   files, or your own.
@@ -340,6 +341,58 @@ val reactive: StateFlowMutableKrate<Int> = nonNull.asStateFlowMutableKrate()
 ```
 
 All wrappers share the same underlying lock, so the entire chain is thread-safe.
+
+## 📁 KrateDirectory
+
+Use `KrateDirectory<K, V>` when each key is stored separately (for example, one file per player)
+instead of serializing one `Map<K, V>` into a single `Krate`.
+
+`DefaultKrateDirectory` keeps nothing in memory: per-key coroutine locks exist only while an
+operation for that key is running, and `loadAll()` bounds concurrent reads with `maxConcurrency`.
+
+```kotlin
+val storage = FileKrateDirectoryStorage<UUID, PlayerHomes>(
+    folder = File("data/homes"),
+    extension = "json",
+    keyToFileName = UUID::toString,
+    fileNameToKey = { name -> runCatching { UUID.fromString(name) }.getOrNull() },
+    encode = { homes -> json.encodeToString(homes) },
+    decode = { raw -> runCatching { json.decodeFromString<PlayerHomes>(raw) }.getOrNull() }
+)
+
+val homes: KrateDirectory<UUID, PlayerHomes> = DefaultKrateDirectory(
+    storage = storage,
+    factory = { PlayerHomes(homes = emptyMap()) },
+    maxConcurrency = 8
+)
+
+val all: Map<UUID, PlayerHomes> = homes.loadAll()
+val current: PlayerHomes? = homes.get(playerUuid)
+homes.update(playerUuid) { it.copy(homes = it.homes + ("base" to "world:0:64:0")) }
+homes.delete(playerUuid)
+
+// Per-key SuspendMutableKrate sharing the same per-key lock
+val playerKrate: SuspendMutableKrate<PlayerHomes> = homes.krateOf(playerUuid)
+```
+
+`FileKrateDirectoryStorage` (JVM) writes via a `.tmp` file + atomic move on an IO dispatcher and
+rejects path-traversal keys. Implement `KrateDirectoryStorage<K, V>` for any other backend, or use
+`InMemoryKrateDirectoryStorage()` in tests and multiplatform code.
+
+### Reactive In-Memory Cache
+
+Wrap any `KrateDirectory` with `.asStateFlowKrateDirectory()` when you explicitly want entries held
+in memory and exposed as a `StateFlow<Map<K, V>>`:
+
+```kotlin
+val reactiveHomes: StateFlowKrateDirectory<UUID, PlayerHomes> = homes.asStateFlowKrateDirectory()
+
+reactiveHomes.loadAll()
+val cached: PlayerHomes? = reactiveHomes.entriesFlow.value[playerUuid]
+
+reactiveHomes.evict(playerUuid)
+reactiveHomes.clearCache()
+```
 
 ## 🌍 Platform Support
 
