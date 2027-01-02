@@ -3,39 +3,52 @@ package ru.astrainteractive.klibs.kstorage.directory
 import ru.astrainteractive.klibs.kstorage.suspend.SuspendMutableKrate
 
 /**
- * Reactive keyed directory managing per-key [SuspendMutableKrate] instances backed by [KrateDirectoryStorage].
+ * Stateless keyed directory managing per-key [SuspendMutableKrate] views backed by [KrateDirectoryStorage].
  */
-interface KrateDirectory<K, V> : ReadOnlyKrateDirectory<K, V> {
+interface KrateDirectory<K, V> {
     /**
-     * Returns the per-key [SuspendMutableKrate] for [key], creating and caching it on first access.
+     * Lists all keys currently present in the backing storage.
      */
-    suspend fun krateOf(key: K): SuspendMutableKrate<V>
+    suspend fun keys(): Set<K>
 
     /**
-     * Persists [value] under [key] and updates [entriesFlow].
+     * Loads the stored value for [key] without creating a default when absent.
+     *
+     * @return the loaded value, or `null` if no entry exists in storage.
+     */
+    suspend fun get(key: K): V?
+
+    /**
+     * Returns the stored value for [key], or computes a default via the directory factory when absent.
+     */
+    suspend fun getOrDefault(key: K): V
+
+    /**
+     * Returns a lightweight [SuspendMutableKrate] bound to [key] that shares this directory's
+     * per-key synchronization without caching values or retaining entries in memory.
+     */
+    fun krateOf(key: K): SuspendMutableKrate<V>
+
+    /**
+     * Persists [value] under [key].
      */
     suspend fun save(key: K, value: V)
 
     /**
      * Atomically loads the current value (or default) for [key], transforms it with [block],
-     * persists the result, updates [entriesFlow], and returns the updated value.
+     * persists the result, and returns the updated value.
      */
     suspend fun update(key: K, block: suspend (V) -> V): V
 
     /**
-     * Deletes [key] from backing storage, evicts its cached krate, and removes it from [entriesFlow].
+     * Deletes [key] from backing storage.
      *
      * @return `true` if an entry existed in storage and was removed, `false` otherwise.
      */
     suspend fun delete(key: K): Boolean
 
     /**
-     * Drops [key] from the in-memory krate cache and [entriesFlow] without modifying backing storage.
+     * Loads every key reported by storage concurrently and returns the resulting snapshot.
      */
-    suspend fun evict(key: K)
-
-    /**
-     * Clears the in-memory krate cache and resets [entriesFlow] to an empty map without modifying backing storage.
-     */
-    suspend fun clearCache()
+    suspend fun loadAll(): Map<K, V>
 }

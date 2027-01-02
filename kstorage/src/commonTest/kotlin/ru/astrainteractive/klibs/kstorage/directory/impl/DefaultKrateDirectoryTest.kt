@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.TestResult
@@ -12,15 +13,15 @@ import kotlinx.coroutines.test.runTest
 import ru.astrainteractive.klibs.kstorage.directory.KrateDirectoryStorage
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class DefaultKrateDirectoryTest {
     @Test
-    fun GIVEN_empty_storage_WHEN_get_missing_key_THEN_returns_null_without_polluting_flow(): TestResult {
+    fun GIVEN_empty_storage_WHEN_get_missing_key_THEN_returns_null_and_retains_zero_locks(): TestResult {
         return runTest {
             val storage = InMemoryKrateDirectoryStorage<String, Int>()
             val directory = DefaultKrateDirectory(storage = storage, factory = { DEFAULT_VALUE })
@@ -28,13 +29,26 @@ internal class DefaultKrateDirectoryTest {
             val loaded = directory.get("missing")
 
             assertNull(loaded)
-            assertTrue(directory.entriesFlow.value.isEmpty())
             assertTrue(directory.keys().isEmpty())
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
     @Test
-    fun GIVEN_empty_storage_WHEN_getOrDefault_called_THEN_returns_factory_value_and_updates_entries_flow(): TestResult {
+    fun GIVEN_populated_storage_WHEN_get_existing_key_THEN_returns_value_and_retains_zero_locks(): TestResult {
+        return runTest {
+            val storage = InMemoryKrateDirectoryStorage(initialEntries = mapOf("alpha" to 123))
+            val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+
+            val loaded = directory.get("alpha")
+
+            assertEquals(123, loaded)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+        }
+    }
+
+    @Test
+    fun GIVEN_empty_storage_WHEN_getOrDefault_called_THEN_returns_factory_value_without_persisting(): TestResult {
         return runTest {
             val storage = InMemoryKrateDirectoryStorage<String, String>()
             val directory = DefaultKrateDirectory(
@@ -45,47 +59,74 @@ internal class DefaultKrateDirectoryTest {
             val value = directory.getOrDefault("alpha")
 
             assertEquals("default-alpha", value)
-            assertEquals(mapOf("alpha" to "default-alpha"), directory.entriesFlow.value)
+            assertNull(storage.load("alpha"))
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
     @Test
-    fun GIVEN_directory_WHEN_save_and_update_called_THEN_persists_to_storage_and_updates_entries_flow(): TestResult {
+    fun GIVEN_directory_WHEN_save_and_update_called_THEN_persists_to_storage_and_retains_zero_locks(): TestResult {
         return runTest {
             val storage = InMemoryKrateDirectoryStorage<String, Int>()
             val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
 
             directory.save("score", 10)
             assertEquals(10, storage.load("score"))
-            assertEquals(mapOf("score" to 10), directory.entriesFlow.value)
 
             val updated = directory.update("score") { current -> current + 5 }
 
             assertEquals(15, updated)
             assertEquals(15, storage.load("score"))
-            assertEquals(mapOf("score" to 15), directory.entriesFlow.value)
             assertEquals(setOf("score"), directory.keys())
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
     @Test
-    fun GIVEN_directory_WHEN_krateOf_called_repeatedly_THEN_returns_same_instance_and_syncs_entries_flow(): TestResult {
+    fun GIVEN_directory_WHEN_krateOf_called_repeatedly_THEN_shares_per_key_lock_and_retains_zero_locks(): TestResult {
         return runTest {
-            val storage = InMemoryKrateDirectoryStorage<String, Int>()
+            val storage = DelayingStorage<String, Int>(initialEntries = emptyMap())
             val directory = DefaultKrateDirectory(storage = storage, factory = { DEFAULT_VALUE })
 
             val first = directory.krateOf("player-1")
             val second = directory.krateOf("player-1")
-            assertSame(first, second)
 
-            first.save(99)
-            assertEquals(99, storage.load("player-1"))
-            assertEquals(mapOf("player-1" to 99), directory.entriesFlow.value)
+            assertEquals(DEFAULT_VALUE, first.getValue())
+            first.save(0)
 
+            val updatesPerView = 20
+            coroutineScope {
+                val firstJobs = (1..updatesPerView).map {
+                    async {
+                        first.save { current ->
+                            delay(1.milliseconds)
+                            current + 1
+                        }
+                    }
+                }
+                val secondJobs = (1..updatesPerView).map {
+                    async {
+                        second.saveAndGet { current ->
+                            delay(1.milliseconds)
+                            current + 1
+                        }
+                    }
+                }
+                firstJobs.awaitAll()
+                secondJobs.awaitAll()
+            }
+
+            assertEquals(updatesPerView * 2, storage.load("player-1"))
+            assertEquals(updatesPerView * 2, second.getValue())
+
+            first.reset()
+            assertEquals(DEFAULT_VALUE, storage.load("player-1"))
+
+            second.save(99)
             val resetValue = first.resetAndGet()
             assertEquals(DEFAULT_VALUE, resetValue)
             assertEquals(DEFAULT_VALUE, storage.load("player-1"))
-            assertEquals(mapOf("player-1" to DEFAULT_VALUE), directory.entriesFlow.value)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -103,12 +144,12 @@ internal class DefaultKrateDirectoryTest {
             assertFalse(secondDelete)
             assertNull(storage.load("home"))
             assertNull(directory.get("home"))
-            assertFalse("home" in directory.entriesFlow.value)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
     @Test
-    fun GIVEN_populated_storage_WHEN_loadAll_called_THEN_respects_max_concurrency_and_updates_flow(): TestResult {
+    fun GIVEN_populated_storage_WHEN_loadAll_called_THEN_respects_max_concurrency_and_retains_zero_locks(): TestResult {
         return runTest {
             val entries = (1..10).associate { index -> "key-$index" to index * 10 }
             val storage = ConcurrencyTrackingStorage(initialEntries = entries)
@@ -122,8 +163,8 @@ internal class DefaultKrateDirectoryTest {
             val loaded = directory.loadAll()
 
             assertEquals(entries, loaded)
-            assertEquals(entries, directory.entriesFlow.value)
             assertEquals(maxConcurrency, storage.peakActiveLoads)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -142,28 +183,7 @@ internal class DefaultKrateDirectoryTest {
 
             assertEquals(entries, loaded)
             assertEquals(1, storage.peakActiveLoads)
-        }
-    }
-
-    @Test
-    fun GIVEN_cached_entries_WHEN_evict_and_clearCache_called_THEN_clears_flow_without_deleting_storage(): TestResult {
-        return runTest {
-            val storage = InMemoryKrateDirectoryStorage<String, Int>()
-            val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
-            directory.save("a", 1)
-            directory.save("b", 2)
-
-            directory.evict("a")
-            assertEquals(mapOf("b" to 2), directory.entriesFlow.value)
-            assertEquals(1, storage.load("a"))
-
-            directory.clearCache()
-            assertTrue(directory.entriesFlow.value.isEmpty())
-            assertEquals(1, storage.load("a"))
-            assertEquals(2, storage.load("b"))
-
-            assertEquals(1, directory.get("a"))
-            assertEquals(mapOf("a" to 1), directory.entriesFlow.value)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -186,7 +206,7 @@ internal class DefaultKrateDirectoryTest {
             }
 
             assertEquals(totalUpdates, storage.load("counter"))
-            assertEquals(totalUpdates, directory.entriesFlow.value["counter"])
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -217,10 +237,9 @@ internal class DefaultKrateDirectoryTest {
                 assertEquals("value-b", second.await())
             }
 
-            assertEquals(
-                mapOf("key-a" to "value-a", "key-b" to "value-b"),
-                directory.entriesFlow.value
-            )
+            assertEquals("value-a", storage.load("key-a"))
+            assertEquals("value-b", storage.load("key-b"))
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -251,7 +270,66 @@ internal class DefaultKrateDirectoryTest {
             }
 
             assertNull(directory.get("shared"))
-            assertFalse("shared" in directory.entriesFlow.value)
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+        }
+    }
+
+    @Test
+    fun GIVEN_failing_storage_WHEN_operation_throws_THEN_lock_is_released_and_retains_zero_locks(): TestResult {
+        return runTest {
+            val storage = FailingStorage<String, Int>()
+            val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+
+            storage.failNextSave = true
+            assertFailsWith<IllegalStateException> {
+                directory.save("broken", 10)
+            }
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+
+            storage.failNextLoad = true
+            assertFailsWith<IllegalStateException> {
+                directory.get("broken")
+            }
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+
+            directory.save("broken", 20)
+            assertEquals(20, directory.get("broken"))
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+        }
+    }
+
+    @Test
+    fun GIVEN_in_flight_operations_WHEN_cancelled_THEN_locks_are_released(): TestResult {
+        return runTest {
+            val storage = InMemoryKrateDirectoryStorage<String, Int>()
+            val directory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+            val holderEntered = CompletableDeferred<Unit>()
+
+            val holderJob = launch {
+                directory.update("cancel-key") {
+                    holderEntered.complete(Unit)
+                    CompletableDeferred<Int>().await()
+                }
+            }
+            holderEntered.await()
+            assertEquals(1, directory.keyedMutex.activeLockCount())
+
+            val waiterJob = launch {
+                directory.save("cancel-key", 99)
+            }
+            delay(1.milliseconds)
+
+            waiterJob.cancel()
+            waiterJob.join()
+            assertEquals(1, directory.keyedMutex.activeLockCount())
+
+            holderJob.cancel()
+            holderJob.join()
+            assertEquals(0, directory.keyedMutex.activeLockCount())
+
+            directory.save("cancel-key", 42)
+            assertEquals(42, directory.get("cancel-key"))
+            assertEquals(0, directory.keyedMutex.activeLockCount())
         }
     }
 
@@ -313,6 +391,36 @@ internal class DefaultKrateDirectoryTest {
 
         override suspend fun delete(key: K): Boolean {
             return mutex.withLock { entries.remove(key) != null }
+        }
+    }
+
+    private class FailingStorage<K, V> : KrateDirectoryStorage<K, V> {
+        private val delegate = InMemoryKrateDirectoryStorage<K, V>()
+        var failNextLoad = false
+        var failNextSave = false
+
+        override suspend fun listKeys(): Set<K> {
+            return delegate.listKeys()
+        }
+
+        override suspend fun load(key: K): V? {
+            if (failNextLoad) {
+                failNextLoad = false
+                error("Simulated load failure")
+            }
+            return delegate.load(key)
+        }
+
+        override suspend fun save(key: K, value: V) {
+            if (failNextSave) {
+                failNextSave = false
+                error("Simulated save failure")
+            }
+            delegate.save(key, value)
+        }
+
+        override suspend fun delete(key: K): Boolean {
+            return delegate.delete(key)
         }
     }
 

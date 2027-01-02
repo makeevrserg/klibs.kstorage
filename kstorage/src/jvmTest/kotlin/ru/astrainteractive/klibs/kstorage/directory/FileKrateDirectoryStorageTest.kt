@@ -130,31 +130,53 @@ internal class FileKrateDirectoryStorageTest {
     }
 
     @Test
-    fun GIVEN_directory_with_file_storage_WHEN_restarted_THEN_persisted_entries_survive(): TestResult {
+    fun GIVEN_stateless_directory_with_file_storage_WHEN_restarted_THEN_persisted_entries_survive(): TestResult {
         return runTest {
             withTempFolder { folder ->
-                val storage = FileKrateDirectoryStorage(
-                    folder = folder,
-                    extension = ".json",
-                    keyToFileName = { key: String -> key },
-                    fileNameToKey = { name -> name },
-                    encode = { value: Int -> value.toString() },
-                    decode = { raw -> raw.toIntOrNull() }
-                )
+                val storage = createIntStorage(folder = folder)
 
                 val firstDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                firstDirectory.save("player-a", 10)
+                firstDirectory.update("player-b") { current -> current + 25 }
+                firstDirectory.krateOf("player-c").save(50)
+                assertEquals(0, firstDirectory.keyedMutex.activeLockCount())
+
+                val restartedDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                val loaded = restartedDirectory.loadAll()
+
+                assertEquals(
+                    mapOf("player-a" to 10, "player-b" to 25, "player-c" to 50),
+                    loaded
+                )
+                assertTrue(restartedDirectory.delete("player-a"))
+                assertEquals(setOf("player-b", "player-c"), restartedDirectory.keys())
+                assertEquals(0, restartedDirectory.keyedMutex.activeLockCount())
+            }
+        }
+    }
+
+    @Test
+    fun GIVEN_state_flow_directory_with_file_storage_WHEN_restarted_THEN_flow_and_disk_stay_in_sync(): TestResult {
+        return runTest {
+            withTempFolder { folder ->
+                val storage = createIntStorage(folder = folder)
+
+                val firstDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                    .asStateFlowKrateDirectory()
                 firstDirectory.save("player-a", 10)
                 firstDirectory.update("player-b") { current -> current + 25 }
                 firstDirectory.evict("player-a")
                 assertEquals(mapOf("player-b" to 25), firstDirectory.entriesFlow.value)
 
                 val restartedDirectory = DefaultKrateDirectory(storage = storage, factory = { 0 })
+                    .asStateFlowKrateDirectory()
                 val loaded = restartedDirectory.loadAll()
 
                 assertEquals(mapOf("player-a" to 10, "player-b" to 25), loaded)
                 assertEquals(loaded, restartedDirectory.entriesFlow.value)
 
                 assertTrue(restartedDirectory.delete("player-a"))
+                assertEquals(mapOf("player-b" to 25), restartedDirectory.entriesFlow.value)
                 assertEquals(setOf("player-b"), restartedDirectory.keys())
             }
         }
@@ -168,6 +190,17 @@ internal class FileKrateDirectoryStorageTest {
             fileNameToKey = { fileName -> fileName },
             encode = { value -> value },
             decode = { raw -> raw }
+        )
+    }
+
+    private fun createIntStorage(folder: File): FileKrateDirectoryStorage<String, Int> {
+        return FileKrateDirectoryStorage(
+            folder = folder,
+            extension = ".json",
+            keyToFileName = { key -> key },
+            fileNameToKey = { name -> name },
+            encode = { value -> value.toString() },
+            decode = { raw -> raw.toIntOrNull() }
         )
     }
 

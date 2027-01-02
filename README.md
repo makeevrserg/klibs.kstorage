@@ -17,7 +17,7 @@ underlying storage mechanisms.
 - **Thread-Safe by Default**: Every Krate is protected by a built-in platform-specific lock — no
   manual synchronization needed.
 - **Reactive**: First-class `StateFlow` and `Flow` support for observing value changes.
-- **Keyed Directory Storage**: `KrateDirectory` manages file-per-entity / key-per-entity collections with per-key locks, reactive `entriesFlow`, bounded parallel loading, and atomic JVM file writes.
+- **Keyed Directory Storage**: `KrateDirectory` manages file-per-entity / key-per-entity collections with zero-retention per-key locks, bounded parallel loading, atomic JVM file writes, and explicit opt-in `StateFlowKrateDirectory` caching.
 - **Lightweight**: Minimal overhead with a focus on simplicity and performance.
 - **Extensible**: Easily integrate with any storage backend — SharedPreferences, DataStore, ROOM,
   files, or your own.
@@ -353,19 +353,26 @@ in a single `SuspendMutableKrate<Map<K, V>>` has two major drawbacks:
 2. A single global lock serializes unrelated keys against each other.
 
 On the other hand, constructing a fresh `DefaultSuspendMutableKrate` on every call creates a new
-lock each time (so concurrent writes for the same key race) and gives you no shared reactive view
-of the whole directory.
+lock each time (so concurrent writes for the same key race).
 
-`KrateDirectory<K, V>` solves this by managing a registry of per-key `SuspendMutableKrate<V>`
-instances backed by a pluggable `KrateDirectoryStorage<K, V>`:
+`KrateDirectory` follows the same two-layer philosophy as the rest of KStorage:
 
-| Concern | `SuspendMutableKrate<Map<K, V>>` | `KrateDirectory<K, V>` |
-|---|---|---|
-| Storage layout | One shared blob/file | One independent entry/file per key |
-| Concurrency | One lock for all keys | Independent coroutine `Mutex` per key |
-| Bulk startup load | Single read | Concurrent `loadAll()` bounded by `Semaphore(maxConcurrency)` |
-| Reactive observation | Whole-map `StateFlow` | Shared `entriesFlow: StateFlow<Map<K, V>>` synced with per-key krates |
-| Single-key access | Manual map copy | `krateOf(key): SuspendMutableKrate<V>` (cached, shared lock) |
+1. **`DefaultKrateDirectory<K, V>` — Stateless (zero in-memory cache):** retains **0 entries in RAM**
+   when idle. Per-key coroutine locks are allocated only while an operation for that key is actively
+   running and released immediately afterward. Best for large player/entity sets where holding
+   everything in memory is undesirable.
+2. **`StateFlowKrateDirectory<K, V>` (`.asStateFlowKrateDirectory()`) — Explicit opt-in reactive cache:**
+   wraps any `KrateDirectory` to maintain an in-memory `entriesFlow: StateFlow<Map<K, V>>` with
+   `evict(key)` and `clearCache()`. Best when you want reactive indexes (`entriesFlow.map { ... }`)
+   and instant in-memory lookups (`entriesFlow.value[key]`).
+
+| Concern | `SuspendMutableKrate<Map<K, V>>` | `DefaultKrateDirectory<K, V>` | `StateFlowKrateDirectory<K, V>` |
+|---|---|---|---|
+| Storage layout | One shared blob/file | One independent entry/file per key | Delegates to `KrateDirectory` |
+| Memory footprint when idle | Whole map if cached | **0 entries retained in RAM** | Opt-in in-memory `entriesFlow` + `evict`/`clearCache` |
+| Concurrency | One lock for all keys | Ephemeral per-key coroutine `Mutex` | Per-key atomic sync between storage and `entriesFlow` |
+| Bulk startup load | Single read | Concurrent `loadAll()` bounded by `Semaphore(maxConcurrency)` | Populates `entriesFlow` from `loadAll()` |
+| Single-key access | Manual map copy | `krateOf(key): SuspendMutableKrate<V>` (lightweight, shared per-key lock) | `krateOf(key)` synced with `entriesFlow` |
 
 ### File-per-Entity Storage on JVM (`FileKrateDirectoryStorage`)
 
@@ -396,6 +403,7 @@ val storage = FileKrateDirectoryStorage<UUID, PlayerHomes>(
     decode = { raw -> runCatching { json.decodeFromString<PlayerHomes>(raw) }.getOrNull() }
 )
 
+// Stateless directory — zero entries retained in memory when idle
 val homesDirectory: KrateDirectory<UUID, PlayerHomes> = DefaultKrateDirectory(
     storage = storage,
     factory = { PlayerHomes(homes = emptyMap()) },
@@ -403,16 +411,17 @@ val homesDirectory: KrateDirectory<UUID, PlayerHomes> = DefaultKrateDirectory(
 )
 ```
 
-### Reading, Updating, Bulk Loading, and Deleting
+### Stateless Reading, Updating, Bulk Loading, and Deleting
 
 ```kotlin
 // Load all existing files concurrently (at most maxConcurrency files at a time)
+// without retaining them in memory inside DefaultKrateDirectory
 val allHomes: Map<UUID, PlayerHomes> = homesDirectory.loadAll()
 
 // Read without creating a default if the file does not exist
 val existing: PlayerHomes? = homesDirectory.get(playerUuid)
 
-// Read or materialize default from factory
+// Read or compute default from factory
 val current: PlayerHomes = homesDirectory.getOrDefault(playerUuid)
 
 // Atomic per-key read-modify-write (other players are NOT blocked)
@@ -420,41 +429,61 @@ val updated: PlayerHomes = homesDirectory.update(playerUuid) { data ->
     data.copy(homes = data.homes + ("base" to "world:100:64:-20"))
 }
 
-// Delete the file, evict its cached krate, and remove it from entriesFlow
-val removed: Boolean = homesDirectory.delete(playerUuid)
+// Hand a lightweight single-key SuspendMutableKrate to a feature (non-suspend, shared per-key lock)
+val playerKrate: SuspendMutableKrate<PlayerHomes> = homesDirectory.krateOf(playerUuid)
+playerKrate.save { data -> data.copy(homes = data.homes - "base") }
 
-// Drop from memory without touching disk (for example on player quit or reload)
-homesDirectory.evict(playerUuid)
-homesDirectory.clearCache()
+// Delete the file from disk
+val removed: Boolean = homesDirectory.delete(playerUuid)
 ```
 
-### Reactive Indexes (`entriesFlow`) & Per-Key Krates (`krateOf`)
+### Opt-In Reactive Cache (`StateFlowKrateDirectory`)
 
-Every mutation through `homesDirectory` or through a per-key `SuspendMutableKrate` returned by
-`krateOf(key)` automatically updates `entriesFlow`:
+When you want an in-memory reactive `StateFlow<Map<K, V>>`, wrap any `KrateDirectory` with
+`.asStateFlowKrateDirectory()`:
 
 ```kotlin
-// Build a reactive derived index across all loaded entities
-val totalHomesCount: Flow<Int> = homesDirectory.entriesFlow.map { entries ->
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import ru.astrainteractive.klibs.kstorage.directory.StateFlowKrateDirectory
+import ru.astrainteractive.klibs.kstorage.directory.asStateFlowKrateDirectory
+
+val reactiveHomes: StateFlowKrateDirectory<UUID, PlayerHomes> =
+    homesDirectory.asStateFlowKrateDirectory()
+
+// Populate entriesFlow concurrently on startup
+reactiveHomes.loadAll()
+
+// Instant in-memory lookup
+val cachedPlayer: PlayerHomes? = reactiveHomes.entriesFlow.value[playerUuid]
+
+// Build a reactive derived index across all cached entities
+val totalHomesCount: Flow<Int> = reactiveHomes.entriesFlow.map { entries ->
     entries.values.sumOf { it.homes.size }
 }
 
-// Hand a single-key SuspendMutableKrate to a feature that only needs one player's data
-val playerKrate: SuspendMutableKrate<PlayerHomes> = homesDirectory.krateOf(playerUuid)
+// Mutations through reactiveHomes or reactiveHomes.krateOf(playerUuid) keep entriesFlow in sync
+val playerKrate: SuspendMutableKrate<PlayerHomes> = reactiveHomes.krateOf(playerUuid)
 playerKrate.save { data -> data.copy(homes = data.homes - "base") }
-// homesDirectory.entriesFlow immediately reflects the updated entry
+
+// Drop from entriesFlow without touching disk (for example on player quit or reload)
+reactiveHomes.evict(playerUuid)
+reactiveHomes.clearCache()
 ```
 
 ### Multiplatform & Testing (`InMemoryKrateDirectoryStorage`)
 
-`KrateDirectory`, `ReadOnlyKrateDirectory`, `DefaultKrateDirectory`, `KrateDirectoryStorage`, and
-`InMemoryKrateDirectoryStorage` all live in `commonMain` and work on every KMP target:
+`KrateDirectory`, `StateFlowKrateDirectory`, `DefaultKrateDirectory`,
+`DefaultStateFlowKrateDirectory`, `KrateDirectoryStorage`, and `InMemoryKrateDirectoryStorage`
+all live in `commonMain` and work on every KMP target:
 
 ```kotlin
 val testDirectory: KrateDirectory<String, Int> = DefaultKrateDirectory(
     storage = InMemoryKrateDirectoryStorage(),
     factory = { 0 }
 )
+val reactiveTestDirectory: StateFlowKrateDirectory<String, Int> =
+    testDirectory.asStateFlowKrateDirectory()
 ```
 
 Implement `KrateDirectoryStorage<K, V>` (`listKeys`, `load`, `save`, `delete`) to back
